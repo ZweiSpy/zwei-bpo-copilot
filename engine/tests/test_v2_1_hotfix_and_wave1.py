@@ -14,7 +14,7 @@ import zipfile
 
 from sqlalchemy import select
 
-from app.core.config import Settings, sanitize_postgres_url
+from app.core.config import Settings, sanitize_postgres_url, settings
 from app.models.entities import ReconciliationMatch
 
 
@@ -209,3 +209,37 @@ def test_modo_turbo_selective_high_confidence_approval(test_env):
     r_all = client.post(f"/api/v1/clients/{cid}/reconciliation/approve-matched?competence_month=2026-12")
     assert r_all.status_code == 200
     assert r_all.json()["approved_now"] == 1
+
+
+def test_es256_asymmetric_supabase_jwt_does_not_fail_with_hs256_secret(test_env, monkeypatch):
+    """Garante que tokens ES256 modernos do Supabase não quebrem com 'The specified alg value is not allowed'
+    mesmo quando SUPABASE_JWT_SECRET (HS256) está preenchido nas variáveis de ambiente."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+    import jwt as pyjwt
+    from app.core import auth as auth_mod
+
+    client = test_env["client"]
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    es256_token = pyjwt.encode(
+        {"sub": "uid-es256-owner", "email": "vinitmiranda@hotmail.com"},
+        private_key,
+        algorithm="ES256",
+    )
+
+    monkeypatch.setattr(settings, "app_mode", "saas")
+    monkeypatch.setattr(settings, "supabase_jwt_secret", "legacy-hs256-secret-set-in-vercel")
+    monkeypatch.setattr(settings, "supabase_url", "https://eyzgyoohvgcltsfmwbr.supabase.co")
+    monkeypatch.setattr(settings, "supabase_anon_key", "anon-test-key")
+    monkeypatch.setattr(settings, "bootstrap_admin_email", "vinitmiranda@hotmail.com")
+
+    # Simula fallback /auth/v1/user (ou JWKS) retornando o usuário autenticado
+    monkeypatch.setattr(
+        auth_mod,
+        "_verify_via_supabase_user_endpoint",
+        lambda tok: {"uid": "uid-es256-owner", "email": "vinitmiranda@hotmail.com"},
+    )
+
+    res = client.get("/api/v1/health", headers={"Authorization": f"Bearer {es256_token}"})
+    assert res.status_code == 200
+    assert res.json()["user_email"] == "vinitmiranda@hotmail.com"
+    assert res.json()["user_role"] == "owner"
