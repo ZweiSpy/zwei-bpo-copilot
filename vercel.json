@@ -2,6 +2,11 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "buildCommand": "cd web && npm install && npm run build",
   "outputDirectory": "web/dist",
+  "functions": {
+    "api/index.py": {
+      "includeFiles": "engine/**"
+    }
+  },
   "rewrites": [
     {
       "source": "/api/(.*)",

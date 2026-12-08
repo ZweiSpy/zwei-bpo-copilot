@@ -19,7 +19,7 @@ from app.core.auth import (
 )
 from app.core.config import settings
 from app.core.crypto import decrypt_credentials, encrypt_credentials
-from app.core.database import get_db
+from app.core.database import check_database_connectivity, get_db
 from app.core.storage import storage_adapter
 from app.models.entities import (
     AuditLog,
@@ -60,6 +60,7 @@ from app.models.schemas import (
     ErpSyncResponse,
     GroupMatchRequest,
     IngestBatchResponse,
+    IngestUploadedBatchRequest,
     ManualMatchUpdate,
     MemberCreate,
     MemberOut,
@@ -70,12 +71,13 @@ from app.models.schemas import (
     OlistSyncResponse,
     ReconciliationRunRequest,
     ReconciliationSummaryOut,
+    SignedUploadOut,
+    SignedUploadRequest,
     TransactionCategoryUpdate,
     VaultSearchRequest,
     VaultSearchResponse,
 )
 from app.services.categorization.rule_engine import learn_category_rule, seed_default_categories
-from app.services.demo_seed import seed_elite_rodas_demo
 from app.services.erp.olist_client import OlistReadOnlyClient, sync_olist_entries
 from app.services.erp.olist_connector import exchange_olist_code_for_tokens, verify_oauth_state
 from app.services.erp.sync_orchestrator import (
@@ -99,8 +101,6 @@ from app.services.reconciliation.matcher import (
     run_reconciliation,
 )
 from app.services.reports.dashboard_service import build_dashboard_summary
-from app.services.reports.excel_report import generate_executive_excel
-from app.services.reports.pdf_report import generate_executive_pdf
 from app.services.vault.search_engine import search_vault
 
 router = APIRouter(prefix="/api/v1")
@@ -131,6 +131,7 @@ def _require_client(db: Session, ctx: RequestContext, client_id: str) -> Client:
 # ==============================================================================
 
 @router.get("/public/config")
+@router.get("/auth/config")
 def public_config() -> dict[str, Any]:
     """Retorna apenas metadados públicos seguros para inicializar a tela de Login."""
     return {
@@ -140,6 +141,30 @@ def public_config() -> dict[str, Any]:
         "auth_required": settings.app_mode == "saas",
         "supabase_url": settings.supabase_url,
         "supabase_anon_key": settings.supabase_anon_key,
+        "direct_upload_enabled": bool(
+            settings.app_mode == "saas"
+            and settings.supabase_url.strip()
+            and settings.supabase_service_role_key.strip()
+        ),
+    }
+
+
+@router.get("/public/health")
+def public_health() -> dict[str, Any]:
+    """Diagnóstico público sem segredos para validar deploy Vercel + Supabase."""
+    db_diag = check_database_connectivity()
+    return {
+        "status": "ok" if db_diag.get("reachable") else "degraded",
+        "app": settings.app_name,
+        "version": settings.app_version,
+        "mode": settings.app_mode,
+        "auth_required": settings.app_mode == "saas",
+        "supabase_auth_configured": bool(settings.supabase_url.strip() and settings.supabase_anon_key.strip()),
+        "storage_cloud_configured": bool(settings.supabase_url.strip() and settings.supabase_service_role_key.strip()),
+        "db_reachable": bool(db_diag.get("reachable")),
+        "db_backend": db_diag.get("backend"),
+        "db_schema_ready": bool(db_diag.get("schema_ready")),
+        "warning": str(db_diag.get("warning") or ""),
     }
 
 
@@ -302,6 +327,8 @@ def seed_demo(
 ) -> dict[str, Any]:
     require_write_role(ctx)
     _ensure_workspace(db, ctx)
+    from app.services.demo_seed import seed_elite_rodas_demo
+
     res = seed_elite_rodas_demo(db, storage_adapter, ctx.workspace_id, competence_month)
     record_audit_log(db, ctx.workspace_id, ctx.email, "demo_seeded", "client", str(res.get("client_id", "")), res, commit=True)
     return res
@@ -477,6 +504,97 @@ async def ingest_inbox(
         "client",
         client_id,
         {"month": competence_month, "imported": res.imported_count, "duplicates": res.duplicate_count},
+        client_id=client_id,
+        commit=True,
+    )
+    return res
+
+
+@router.post("/clients/{client_id}/inbox/upload-url", response_model=SignedUploadOut)
+def create_inbox_signed_upload_url(
+    client_id: str,
+    payload: SignedUploadRequest,
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_current_context),
+) -> SignedUploadOut:
+    """Gera Signed Upload URL no Supabase Storage para contornar o limite HTTP de 4.5 MB da Vercel."""
+    require_write_role(ctx)
+    _require_client(db, ctx, client_id)
+    try:
+        signed = storage_adapter.create_signed_upload_url(ctx.workspace_id, client_id, payload.filename)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Não foi possível gerar URL de upload direto no Supabase Storage: {exc}",
+        ) from exc
+
+    if not signed:
+        return SignedUploadOut(direct_upload_supported=False)
+    return SignedUploadOut(
+        direct_upload_supported=True,
+        storage_key=signed["storage_key"],
+        signed_url=signed["signed_url"],
+        token=signed.get("token", ""),
+    )
+
+
+@router.post("/clients/{client_id}/inbox/ingest-uploaded", response_model=IngestBatchResponse)
+def ingest_uploaded_from_storage(
+    client_id: str,
+    payload: IngestUploadedBatchRequest,
+    db: Session = Depends(get_db),
+    ctx: RequestContext = Depends(get_current_context),
+) -> IngestBatchResponse:
+    """Processa arquivos (ou pacotes .ZIP) enviados diretamente ao bucket privado via Signed URL."""
+    require_write_role(ctx)
+    _require_client(db, ctx, client_id)
+    assert_month_unlocked(db, ctx.workspace_id, client_id, payload.competence_month)
+    seed_default_categories(db, ctx.workspace_id, client_id)
+    db.commit()
+
+    allowed_prefix = f"{ctx.workspace_id}/{client_id}/"
+    file_tuples: list[tuple[str, str, bytes]] = []
+    staging_keys_to_cleanup: list[str] = []
+
+    for item in payload.uploaded_items:
+        if not item.storage_key.startswith(allowed_prefix) or ".." in item.storage_key:
+            raise HTTPException(status_code=403, detail="Chave de storage inválida para este cliente.")
+        try:
+            raw_bytes = storage_adapter.read_bytes(item.storage_key)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Não foi possível ler '{item.filename}' do Storage ({exc}).",
+            ) from exc
+        file_tuples.append((item.filename, item.mime_type, raw_bytes))
+        if "/uploads/" in item.storage_key:
+            staging_keys_to_cleanup.append(item.storage_key)
+
+    res = ingest_files_batch(
+        db=db,
+        storage=storage_adapter,
+        workspace_id=ctx.workspace_id,
+        client_id=client_id,
+        competence_month=payload.competence_month,
+        files=file_tuples,
+        bank_account_id=payload.bank_account_id or None,
+        doc_type_hint=payload.doc_type_hint or None,
+    )
+
+    for temp_key in staging_keys_to_cleanup:
+        try:
+            storage_adapter.delete(temp_key)
+        except Exception:
+            pass
+
+    record_audit_log(
+        db,
+        ctx.workspace_id,
+        ctx.email,
+        "inbox_direct_storage_ingested",
+        "client",
+        client_id,
+        {"month": payload.competence_month, "imported": res.imported_count, "duplicates": res.duplicate_count},
         client_id=client_id,
         commit=True,
     )
@@ -1032,24 +1150,35 @@ def get_reconciliation(
 def approve_all_matched(
     client_id: str,
     competence_month: str = Query(..., pattern=r"^\d{4}-\d{2}$"),
+    min_confidence: float = Query(default=0.0, ge=0.0, le=1.0),
     db: Session = Depends(get_db),
     ctx: RequestContext = Depends(get_current_context),
 ) -> dict[str, int]:
     require_write_role(ctx)
     _require_client(db, ctx, client_id)
     assert_month_unlocked(db, ctx.workspace_id, client_id, competence_month)
-    rows = db.scalars(
-        select(ReconciliationMatch).where(
-            ReconciliationMatch.workspace_id == ctx.workspace_id,
-            ReconciliationMatch.client_id == client_id,
-            ReconciliationMatch.competence_month == competence_month,
-            ReconciliationMatch.status == "matched",
-            ReconciliationMatch.approved.is_(False),
-        )
-    ).all()
+    stmt = select(ReconciliationMatch).where(
+        ReconciliationMatch.workspace_id == ctx.workspace_id,
+        ReconciliationMatch.client_id == client_id,
+        ReconciliationMatch.competence_month == competence_month,
+        ReconciliationMatch.status == "matched",
+        ReconciliationMatch.approved.is_(False),
+    )
+    if min_confidence > 0:
+        stmt = stmt.where(ReconciliationMatch.confidence >= min_confidence)
+    rows = db.scalars(stmt).all()
     for r in rows:
         r.approved = True
-    record_audit_log(db, ctx.workspace_id, ctx.email, "approve_all_matched", "client", client_id, {"count": len(rows), "month": competence_month}, client_id=client_id)
+    record_audit_log(
+        db,
+        ctx.workspace_id,
+        ctx.email,
+        "approve_all_matched",
+        "client",
+        client_id,
+        {"count": len(rows), "month": competence_month, "min_confidence": min_confidence},
+        client_id=client_id,
+    )
     db.commit()
     return {"approved_now": len(rows)}
 
@@ -1151,6 +1280,8 @@ def export_report_pdf(
     ctx: RequestContext = Depends(get_current_context),
 ) -> Response:
     client = _require_client(db, ctx, client_id)
+    from app.services.reports.pdf_report import generate_executive_pdf
+
     pdf_bytes = generate_executive_pdf(db, ctx.workspace_id, client_id, competence_month)
     safe_client = "".join(c if c.isalnum() else "_" for c in client.name).strip("_")
     filename = f"Fechamento_ZweiBPO_{safe_client}_{competence_month}.pdf"
@@ -1169,6 +1300,8 @@ def export_report_excel(
     ctx: RequestContext = Depends(get_current_context),
 ) -> Response:
     client = _require_client(db, ctx, client_id)
+    from app.services.reports.excel_report import generate_executive_excel
+
     xlsx_bytes = generate_executive_excel(db, ctx.workspace_id, client_id, competence_month)
     safe_client = "".join(c if c.isalnum() else "_" for c in client.name).strip("_")
     filename = f"Fechamento_ZweiBPO_{safe_client}_{competence_month}.xlsx"

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Building2,
   UploadCloud,
@@ -11,7 +11,14 @@ import {
   Moon,
   LogOut,
 } from 'lucide-react';
-import { api, setApiAuthToken, type Client, type HealthInfo, type PublicConfig } from './shared/api';
+import {
+  api,
+  setApiAuthToken,
+  type Client,
+  type HealthInfo,
+  type PublicConfig,
+  type PublicHealth,
+} from './shared/api';
 import { currentCompetenceMonth } from './shared/format';
 import { getSupabaseClient } from './shared/supabase';
 import { LoginView } from './features/auth/LoginView';
@@ -39,6 +46,7 @@ export default function App() {
   const [nav, setNav] = useState<NavKey>('clients');
   const [theme, setTheme] = useState<'zwei-dark' | 'zwei-light'>('zwei-dark');
   const [pubConfig, setPubConfig] = useState<PublicConfig | null>(null);
+  const [publicHealth, setPublicHealth] = useState<PublicHealth | null>(null);
   const [booting, setBooting] = useState(true);
   const [sessionReady, setSessionReady] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -48,6 +56,7 @@ export default function App() {
   const [competenceMonth, setCompetenceMonth] = useState<string>(currentCompetenceMonth());
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const authUnsubRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -58,48 +67,93 @@ export default function App() {
     window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 5500);
   }
 
-  useEffect(() => {
-    let unsub: (() => void) | undefined;
-    (async () => {
-      try {
-        const cfg = await api.publicConfig();
-        setPubConfig(cfg);
-        if (!cfg.auth_required) {
-          setSessionReady(true);
-          await loadAuthenticatedWorkspace();
-          return;
-        }
-        const supa = getSupabaseClient(cfg.supabase_url, cfg.supabase_anon_key);
-        if (!supa) {
-          setAuthError('Configure SUPABASE_URL e SUPABASE_ANON_KEY na Vercel.');
-          return;
-        }
-        const { data } = await supa.auth.getSession();
-        if (data.session?.access_token) {
-          setApiAuthToken(data.session.access_token);
-          setSessionReady(true);
-          await loadAuthenticatedWorkspace();
-        }
-        const { data: sub } = supa.auth.onAuthStateChange(async (_evt, session) => {
-          if (session?.access_token) {
-            setApiAuthToken(session.access_token);
-            setAuthError(null);
-            setSessionReady(true);
-            await loadAuthenticatedWorkspace();
-          } else {
-            setApiAuthToken(null);
-            setSessionReady(false);
-          }
-        });
-        unsub = () => sub.subscription.unsubscribe();
-      } catch {
-        setAuthError('Falha ao conectar com a API do Zwei BPO Copilot.');
-      } finally {
-        setBooting(false);
+  const loadAuthenticatedWorkspace = useCallback(async (cfgOverride?: PublicConfig | null): Promise<boolean> => {
+    const activeCfg = cfgOverride ?? pubConfig;
+    try {
+      const [h, list] = await Promise.all([api.health(), api.listClients()]);
+      setHealth(h);
+      setClients(list);
+      setSelectedClientId((prev) => {
+        if (list.length === 0) return '';
+        if (prev && list.some((c) => c.id === prev)) return prev;
+        return list[0].id;
+      });
+      setSessionReady(true);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Acesso negado.';
+      setAuthError(msg);
+      setSessionReady(false);
+      if (activeCfg?.auth_required) {
+        const supa = getSupabaseClient(activeCfg.supabase_url, activeCfg.supabase_anon_key);
+        await supa?.auth.signOut();
       }
-    })();
+      return false;
+    }
+  }, [pubConfig]);
 
-    // Verifica retorno do callback OAuth 2.0 do Olist
+  const bootApplication = useCallback(async () => {
+    if (authUnsubRef.current) {
+      authUnsubRef.current();
+      authUnsubRef.current = null;
+    }
+    setBooting(true);
+    setAuthError(null);
+    try {
+      const cfg = await api.publicConfig();
+      setPubConfig(cfg);
+
+      // Diagnóstico em background (não bloqueia a UI, mas informa avisos úteis do banco)
+      api
+        .publicHealth()
+        .then((ph) => setPublicHealth(ph))
+        .catch(() => setPublicHealth(null));
+
+      if (!cfg.auth_required) {
+        await loadAuthenticatedWorkspace(cfg);
+        return;
+      }
+
+      const supa = getSupabaseClient(cfg.supabase_url, cfg.supabase_anon_key);
+      if (!supa) {
+        setSessionReady(false);
+        setAuthError('Configure SUPABASE_URL e SUPABASE_ANON_KEY nas variáveis de ambiente da Vercel.');
+        return;
+      }
+
+      const { data } = await supa.auth.getSession();
+      if (data.session?.access_token) {
+        setApiAuthToken(data.session.access_token);
+        await loadAuthenticatedWorkspace(cfg);
+      } else {
+        setSessionReady(false);
+      }
+
+      const { data: sub } = supa.auth.onAuthStateChange(async (_evt, session) => {
+        if (session?.access_token) {
+          setApiAuthToken(session.access_token);
+          setAuthError(null);
+          await loadAuthenticatedWorkspace(cfg);
+        } else {
+          setApiAuthToken(null);
+          setSessionReady(false);
+        }
+      });
+      authUnsubRef.current = () => sub.subscription.unsubscribe();
+    } catch (err) {
+      // Fail-Closed estrito: se /api/v1/public/config falhar, mantém pubConfig=null e trava na LoginView
+      setPubConfig(null);
+      setSessionReady(false);
+      const detail = err instanceof Error ? err.message : 'Erro desconhecido';
+      setAuthError(`Não foi possível conectar à API do Zwei BPO Copilot (${detail}).`);
+    } finally {
+      setBooting(false);
+    }
+  }, [loadAuthenticatedWorkspace]);
+
+  useEffect(() => {
+    void bootApplication();
+
     const params = new URLSearchParams(window.location.search);
     if (params.get('olist_connected') === '1') {
       showToast('Olist conectado via OAuth 2.0 com sucesso!');
@@ -111,28 +165,12 @@ export default function App() {
     }
 
     return () => {
-      if (unsub) unsub();
+      if (authUnsubRef.current) {
+        authUnsubRef.current();
+        authUnsubRef.current = null;
+      }
     };
   }, []);
-
-  async function loadAuthenticatedWorkspace() {
-    try {
-      const [h, list] = await Promise.all([api.health(), api.listClients()]);
-      setHealth(h);
-      setClients(list);
-      if (list.length > 0 && !list.some((c) => c.id === selectedClientId)) {
-        setSelectedClientId(list[0].id);
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Acesso negado.';
-      setAuthError(msg);
-      if (pubConfig?.auth_required) {
-        const supa = getSupabaseClient(pubConfig.supabase_url, pubConfig.supabase_anon_key);
-        await supa?.auth.signOut();
-        setSessionReady(false);
-      }
-    }
-  }
 
   async function refreshClients() {
     try {
@@ -164,9 +202,19 @@ export default function App() {
     );
   }
 
-  if (pubConfig?.auth_required && !sessionReady) {
-    const supa = getSupabaseClient(pubConfig.supabase_url, pubConfig.supabase_anon_key);
-    return <LoginView supabase={supa} authError={authError} />;
+  // Fail-Closed: nunca exibe o sistema sem configuração válida ou sem sessão aprovada pela allowlist
+  const mustBlockAtLogin = !pubConfig || !sessionReady;
+  if (mustBlockAtLogin) {
+    const supa = pubConfig ? getSupabaseClient(pubConfig.supabase_url, pubConfig.supabase_anon_key) : null;
+    return (
+      <LoginView
+        supabase={supa}
+        apiConnected={Boolean(pubConfig)}
+        publicHealth={publicHealth}
+        authError={authError}
+        onRetryConnection={bootApplication}
+      />
+    );
   }
 
   const activeClient = clients.find((c) => c.id === selectedClientId) ?? null;
@@ -215,7 +263,7 @@ export default function App() {
           <div className="truncate font-medium text-zwei-text">{health?.user_email ?? 'Operador'}</div>
           <div className="mt-0.5 flex items-center justify-between">
             <span className="uppercase text-zwei-primary">{health?.user_role ?? 'owner'}</span>
-            {pubConfig?.auth_required && (
+            {pubConfig.auth_required && (
               <button
                 onClick={handleLogout}
                 className="inline-flex items-center gap-1 text-rose-400 hover:underline"

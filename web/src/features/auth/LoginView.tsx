@@ -1,23 +1,38 @@
 import React, { useState } from 'react';
-import { Lock, Mail, KeyRound, ShieldAlert } from 'lucide-react';
+import { Lock, Mail, KeyRound, ShieldAlert, RefreshCw, AlertTriangle, CheckCircle2 } from 'lucide-react';
 import type { SupabaseClient } from '@supabase/supabase-js';
+import type { PublicHealth } from '../../shared/api';
 
 interface Props {
   supabase: SupabaseClient | null;
+  apiConnected: boolean;
+  publicHealth: PublicHealth | null;
   authError: string | null;
+  onRetryConnection: () => void;
 }
 
-export const LoginView: React.FC<Props> = ({ supabase, authError }) => {
+export const LoginView: React.FC<Props> = ({
+  supabase,
+  apiConnected,
+  publicHealth,
+  authError,
+  onRetryConnection,
+}) => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
+    if (!apiConnected) {
+      setError('A API ainda não respondeu. Clique em "Tentar Reconectar" abaixo.');
+      return;
+    }
     if (!supabase) {
-      setError('Configuração do Supabase ausente nas variáveis de ambiente da Vercel.');
+      setError('Configuração do Supabase Auth ausente (SUPABASE_URL e SUPABASE_ANON_KEY na Vercel).');
       return;
     }
     setLoading(true);
@@ -35,6 +50,16 @@ export const LoginView: React.FC<Props> = ({ supabase, authError }) => {
       setError(err instanceof Error ? err.message : 'Erro ao autenticar.');
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleRetry() {
+    setRetrying(true);
+    setError(null);
+    try {
+      await onRetryConnection();
+    } finally {
+      setRetrying(false);
     }
   }
 
@@ -70,12 +95,47 @@ export const LoginView: React.FC<Props> = ({ supabase, authError }) => {
           <p className="mt-1 text-xs text-slate-400">
             Acesso Corporativo Restrito — Zwei Coorporações LTDA
           </p>
+          <div className="mt-2 inline-flex items-center gap-1.5 rounded-full border border-slate-700/80 bg-slate-900/70 px-3 py-0.5 text-[11px]">
+            {apiConnected && publicHealth?.db_reachable !== false ? (
+              <>
+                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                <span className="text-emerald-300">Servidor Online • Proteção Fail-Closed</span>
+              </>
+            ) : (
+              <>
+                <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
+                <span className="text-amber-300">
+                  {apiConnected ? 'Atenção na conexão com o Banco' : 'Verificando API Serverless'}
+                </span>
+              </>
+            )}
+          </div>
         </div>
 
         {(error || authError) && (
-          <div className="mt-5 flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
-            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-            <span>{error || authError}</span>
+          <div className="mt-5 space-y-2 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
+            <div className="flex items-start gap-2">
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{error || authError}</span>
+            </div>
+            {!apiConnected && (
+              <button
+                type="button"
+                onClick={handleRetry}
+                disabled={retrying}
+                className="inline-flex items-center gap-1.5 rounded-md border border-cyan-400/40 bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/25"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${retrying ? 'animate-spin' : ''}`} />
+                {retrying ? 'Reconectando...' : 'Tentar Reconectar'}
+              </button>
+            )}
+          </div>
+        )}
+
+        {publicHealth?.warning && (
+          <div className="mt-4 flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+            <span>{publicHealth.warning}</span>
           </div>
         )}
 
@@ -120,8 +180,8 @@ export const LoginView: React.FC<Props> = ({ supabase, authError }) => {
 
           <button
             type="submit"
-            disabled={loading}
-            className="zwei-btn-primary mt-2 flex w-full items-center justify-center gap-2 py-2.5"
+            disabled={loading || !apiConnected}
+            className="zwei-btn-primary mt-2 flex w-full items-center justify-center gap-2 py-2.5 disabled:opacity-50"
           >
             <Lock className="h-4 w-4" />
             {loading ? 'Autenticando...' : 'Entrar no Escritório Digital'}

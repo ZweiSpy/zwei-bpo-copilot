@@ -32,15 +32,21 @@ class StorageAdapter(Protocol):
 
 class LocalStorageAdapter:
     def __init__(self, base_dir: Path | None = None) -> None:
-        self.base_dir = (base_dir or settings.resolved_storage_dir).resolve()
-        self.base_dir.mkdir(parents=True, exist_ok=True)
+        self._explicit_base_dir = base_dir
+
+    @property
+    def base_dir(self) -> Path:
+        path = (self._explicit_base_dir or settings.resolved_storage_dir).resolve()
+        path.mkdir(parents=True, exist_ok=True)
+        return path
 
     def save(self, workspace_id: str, client_id: str, filename: str, content: bytes) -> tuple[str, str]:
         sha = compute_sha256(content)
         safe_name = sanitize_filename(filename)
         rel_key = f"{workspace_id}/{client_id}/{sha[:2]}/{sha}_{safe_name}"
-        target = (self.base_dir / rel_key).resolve()
-        if not str(target).startswith(str(self.base_dir)):
+        root = self.base_dir
+        target = (root / rel_key).resolve()
+        if not str(target).startswith(str(root)):
             raise ValueError("Caminho de armazenamento inválido.")
         target.parent.mkdir(parents=True, exist_ok=True)
         if not target.exists():
@@ -48,8 +54,9 @@ class LocalStorageAdapter:
         return rel_key, sha
 
     def resolve_local_path(self, storage_key: str) -> Path | None:
-        target = (self.base_dir / storage_key).resolve()
-        if not str(target).startswith(str(self.base_dir)):
+        root = self.base_dir
+        target = (root / storage_key).resolve()
+        if not str(target).startswith(str(root)):
             raise ValueError("Tentativa de path traversal bloqueada.")
         return target if target.exists() else None
 
@@ -99,7 +106,7 @@ class SupabaseStorageAdapter:
 
     def read_bytes(self, storage_key: str) -> bytes:
         url = f"{self.base_url}/storage/v1/object/{self.bucket}/{storage_key}"
-        with httpx.Client(timeout=30.0) as client:
+        with httpx.Client(timeout=45.0) as client:
             resp = client.get(url, headers=self._headers())
             resp.raise_for_status()
             return resp.content
@@ -131,10 +138,32 @@ class SupabaseStorageAdapter:
             client.request("DELETE", url, headers=self._headers("application/json"), json={"prefixes": [storage_key]})
 
 
+class DynamicStorageAdapter:
+    """Resolve dinamicamente entre SupabaseStorageAdapter e LocalStorageAdapter sem I/O no import."""
+
+    def _resolve(self) -> StorageAdapter:
+        if settings.app_mode == "saas" and settings.supabase_url.strip() and settings.supabase_service_role_key.strip():
+            return SupabaseStorageAdapter()
+        return LocalStorageAdapter()
+
+    def save(self, workspace_id: str, client_id: str, filename: str, content: bytes) -> tuple[str, str]:
+        return self._resolve().save(workspace_id, client_id, filename, content)
+
+    def read_bytes(self, storage_key: str) -> bytes:
+        return self._resolve().read_bytes(storage_key)
+
+    def resolve_local_path(self, storage_key: str) -> Path | None:
+        return self._resolve().resolve_local_path(storage_key)
+
+    def create_signed_upload_url(self, workspace_id: str, client_id: str, filename: str) -> dict[str, str] | None:
+        return self._resolve().create_signed_upload_url(workspace_id, client_id, filename)
+
+    def delete(self, storage_key: str) -> None:
+        self._resolve().delete(storage_key)
+
+
 def build_storage_adapter() -> StorageAdapter:
-    if settings.app_mode == "saas" and settings.supabase_url and settings.supabase_service_role_key:
-        return SupabaseStorageAdapter()
-    return LocalStorageAdapter()
+    return DynamicStorageAdapter()
 
 
 storage_adapter: StorageAdapter = build_storage_adapter()

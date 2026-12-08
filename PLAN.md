@@ -21,7 +21,8 @@
 | **Fase 3** | Cérebro de Categorização | Limpeza de extratos BR, heurística e memória de regras por cliente | 🟢 Concluída | ✅ Validada |
 | **Fase 4** | Hub ERP Bidirecional (Olist + VHSYS) | OAuth 2.0 Olist, chaves VHSYS API, Pull+Conciliação 1-clique, De/Para e Push Seguro | 🟢 Concluída | ⏳ Pronto p/ teste no Escritório |
 | **Fase 5** | Radar, Agenda Matinal, Relatórios & Cofre | Agenda WhatsApp, Match N:1, Trava de Mês, PDF `>Z<`, Excel 5 abas e Cofre Ninja | 🟢 Concluída | ⏳ Pronto p/ teste no Escritório |
-| **Fase 6** | Online Restrito (Vercel + Supabase) | Login fechado Supabase Auth (`workspace_members`), RLS SQL, Storage privado e `vercel.json` | 🟢 Código Pronto | ⏳ Falta conectar projeto Supabase + Vercel |
+| **Fase 6** | Online Restrito (Vercel + Supabase) | Login fechado Supabase Auth (`workspace_members`), RLS SQL, Storage privado e `vercel.json` | 🟢 Publicada | ✅ Online em `zwei-bpo-copilot.vercel.app` |
+| **Fase 7 (v2.0.1 + v2.1)** | Hotfix Serverless + Onda 1 Produtividade | Bundle `engine/**`, Lazy DB + sanitização URL, Login Fail-Closed, Pacotes `.ZIP`, Upload Direto `> 4.5 MB` e Modo Turbo (`≥ 95%` + Teclado) | 🟢 Concluída | ⏳ Pronto p/ validação ao vivo |
 
 ---
 

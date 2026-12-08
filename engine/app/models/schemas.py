@@ -162,6 +162,32 @@ class IngestBatchResponse(BaseModel):
     results: list[IngestFileResult]
 
 
+class SignedUploadRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    content_type: str = "application/octet-stream"
+    size_bytes: int = Field(default=0, ge=0)
+
+
+class SignedUploadOut(BaseModel):
+    direct_upload_supported: bool
+    storage_key: str = ""
+    signed_url: str = ""
+    token: str = ""
+
+
+class UploadedStorageItem(BaseModel):
+    storage_key: str = Field(..., min_length=3, max_length=512)
+    filename: str = Field(..., min_length=1, max_length=255)
+    mime_type: str = "application/octet-stream"
+
+
+class IngestUploadedBatchRequest(BaseModel):
+    competence_month: str = Field(..., pattern=r"^\d{4}-\d{2}$")
+    bank_account_id: str | None = None
+    doc_type_hint: str | None = None
+    uploaded_items: list[UploadedStorageItem] = Field(..., min_length=1, max_length=100)
+
+
 # --- Transactions ---
 
 class BankTransactionOut(ORMModel):

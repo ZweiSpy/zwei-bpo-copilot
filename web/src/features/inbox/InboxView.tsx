@@ -1,5 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { UploadCloud, FileCheck2, AlertTriangle, CopyX, Download, FolderOpen } from 'lucide-react';
+import {
+  UploadCloud,
+  FileCheck2,
+  AlertTriangle,
+  CopyX,
+  Download,
+  FolderOpen,
+  FileArchive,
+  CloudLightning,
+} from 'lucide-react';
 import { api, type Client, type DocumentItem, type IngestBatchResponse } from '../../shared/api';
 import { docTypeLabel, formatBRL, formatDateBR } from '../../shared/format';
 
@@ -12,6 +21,7 @@ interface Props {
 export const InboxView: React.FC<Props> = ({ client, competenceMonth, onToast }) => {
   const [dragActive, setDragActive] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgressText, setUploadProgressText] = useState('');
   const [selectedAccountId, setSelectedAccountId] = useState('');
   const [docTypeHint, setDocTypeHint] = useState('');
   const [batchResult, setBatchResult] = useState<IngestBatchResponse | null>(null);
@@ -21,7 +31,7 @@ export const InboxView: React.FC<Props> = ({ client, competenceMonth, onToast })
   useEffect(() => {
     if (!client) return;
     setSelectedAccountId(client.bank_accounts[0]?.id ?? '');
-    loadDocs();
+    void loadDocs();
   }, [client?.id, competenceMonth]);
 
   async function loadDocs() {
@@ -42,13 +52,15 @@ export const InboxView: React.FC<Props> = ({ client, competenceMonth, onToast })
     const arr = Array.from(fileList);
     if (arr.length === 0) return;
     setUploading(true);
+    setUploadProgressText('Iniciando envio do lote...');
     try {
-      const res = await api.ingestFiles(
+      const res = await api.ingestFilesSmart(
         client.id,
         competenceMonth,
         arr,
         selectedAccountId || undefined,
         docTypeHint || undefined,
+        (statusText) => setUploadProgressText(statusText),
       );
       setBatchResult(res);
       await loadDocs();
@@ -59,6 +71,7 @@ export const InboxView: React.FC<Props> = ({ client, competenceMonth, onToast })
       onToast(err instanceof Error ? err.message : 'Erro ao ingerir arquivos.');
     } finally {
       setUploading(false);
+      setUploadProgressText('');
     }
   }
 
@@ -80,13 +93,23 @@ export const InboxView: React.FC<Props> = ({ client, competenceMonth, onToast })
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold tracking-tight">Caixa de Entrada Universal</h1>
-        <p className="text-sm text-zwei-muted">
-          Arraste extratos (<code>.ofx</code>, <code>.csv</code>), comprovantes (<code>.pdf</code>,{' '}
-          <code>.png</code>, <code>.jpg</code>), notas fiscais (<code>.xml</code>) ou planilhas ERP (
-          <code>.xlsx</code>). Duplicatas são bloqueadas automaticamente por SHA-256.
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight">Caixa de Entrada Universal</h1>
+          <p className="text-sm text-zwei-muted">
+            Arraste extratos (<code>.ofx</code>, <code>.csv</code>), comprovantes (<code>.pdf</code>,{' '}
+            <code>.png</code>, <code>.jpg</code>), notas fiscais (<code>.xml</code>), planilhas ERP (
+            <code>.xlsx</code>) ou pacotes fechados (<code>.zip</code>). Duplicatas são bloqueadas por SHA-256.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/30 bg-cyan-500/10 px-3 py-1 font-medium text-zwei-primary">
+            <FileArchive className="h-3.5 w-3.5" /> Pacotes .ZIP Automáticos
+          </span>
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/10 px-3 py-1 font-medium text-emerald-300">
+            <CloudLightning className="h-3.5 w-3.5" /> Upload Direto &gt; 4.5 MB
+          </span>
+        </div>
       </div>
 
       {/* Controles de Lote */}
@@ -113,7 +136,7 @@ export const InboxView: React.FC<Props> = ({ client, competenceMonth, onToast })
             value={docTypeHint}
             onChange={(e) => setDocTypeHint(e.target.value)}
           >
-            <option value="">Detecção Automática (Recomendado)</option>
+            <option value="">Detecção Automática (Recomendado — ideal p/ .ZIP misto)</option>
             <option value="statement">Forçar: Extrato Bancário (OFX/CSV)</option>
             <option value="receipt">Forçar: Comprovante (PDF/Imagem OCR)</option>
             <option value="nfe">Forçar: Nota Fiscal XML (NF-e/NFS-e)</option>
@@ -132,9 +155,9 @@ export const InboxView: React.FC<Props> = ({ client, competenceMonth, onToast })
         onDrop={(e) => {
           e.preventDefault();
           setDragActive(false);
-          if (e.dataTransfer.files?.length) handleFiles(e.dataTransfer.files);
+          if (e.dataTransfer.files?.length) void handleFiles(e.dataTransfer.files);
         }}
-        onClick={() => fileInputRef.current?.click()}
+        onClick={() => !uploading && fileInputRef.current?.click()}
         className={`zwei-card flex cursor-pointer flex-col items-center justify-center border-2 border-dashed p-10 text-center transition ${
           dragActive ? 'border-zwei-primary bg-cyan-500/10' : 'hover:border-zwei-primary/70'
         }`}
@@ -143,18 +166,22 @@ export const InboxView: React.FC<Props> = ({ client, competenceMonth, onToast })
           ref={fileInputRef}
           type="file"
           multiple
+          accept=".ofx,.csv,.pdf,.png,.jpg,.jpeg,.webp,.bmp,.xml,.xlsx,.xlsm,.zip"
           className="hidden"
           onChange={(e) => {
-            if (e.target.files?.length) handleFiles(e.target.files);
+            if (e.target.files?.length) void handleFiles(e.target.files);
             e.target.value = '';
           }}
         />
-        <UploadCloud className="mb-3 h-11 w-11 text-zwei-primary" />
+        <UploadCloud className={`mb-3 h-11 w-11 text-zwei-primary ${uploading ? 'animate-bounce' : ''}`} />
         <p className="text-base font-semibold">
-          {uploading ? 'Processando lote, parsers e OCR local...' : 'Arraste os arquivos aqui ou clique para selecionar'}
+          {uploading
+            ? uploadProgressText || 'Processando lote, pacotes ZIP, parsers e OCR...'
+            : 'Arraste arquivos avulsos ou pacotes .ZIP aqui (ou clique para selecionar)'}
         </p>
         <p className="mt-1 text-xs text-zwei-muted">
-          Empresa ativa: <strong>{client.name}</strong> • Competência: <strong>{competenceMonth}</strong>
+          Empresa ativa: <strong>{client.name}</strong> • Competência: <strong>{competenceMonth}</strong> • Lotes
+          grandes sobem direto ao Supabase Storage sem limite de 4.5 MB
         </p>
       </div>
 
@@ -180,7 +207,7 @@ export const InboxView: React.FC<Props> = ({ client, competenceMonth, onToast })
               )}
             </div>
           </div>
-          <div className="space-y-1.5 text-sm">
+          <div className="max-h-72 space-y-1.5 overflow-y-auto text-sm">
             {batchResult.results.map((r, i) => (
               <div
                 key={`${r.filename}-${i}`}
@@ -253,14 +280,14 @@ export const InboxView: React.FC<Props> = ({ client, competenceMonth, onToast })
                     <td className="px-4 py-3 text-right">
                       <div className="inline-flex gap-1.5">
                         <button
-                          onClick={() => handleOpenLocal(d.id, d.filename)}
+                          onClick={() => void handleOpenLocal(d.id, d.filename)}
                           className="zwei-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs"
                           title="Abrir arquivo"
                         >
                           <FolderOpen className="h-3.5 w-3.5" /> Abrir
                         </button>
                         <button
-                          onClick={() => api.downloadDocument(d.id, d.filename)}
+                          onClick={() => void api.downloadDocument(d.id, d.filename)}
                           className="zwei-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs"
                           title="Baixar arquivo"
                         >

@@ -5,6 +5,28 @@ export interface PublicConfig {
   auth_required: boolean;
   supabase_url: string;
   supabase_anon_key: string;
+  direct_upload_enabled?: boolean;
+}
+
+export interface PublicHealth {
+  status: string;
+  app: string;
+  version: string;
+  mode: string;
+  auth_required: boolean;
+  supabase_auth_configured: boolean;
+  storage_cloud_configured: boolean;
+  db_reachable: boolean;
+  db_backend: string;
+  db_schema_ready: boolean;
+  warning: string;
+}
+
+export interface SignedUploadOut {
+  direct_upload_supported: boolean;
+  storage_key: string;
+  signed_url: string;
+  token: string;
 }
 
 export interface HealthInfo {
@@ -375,8 +397,11 @@ export async function downloadAuthenticatedFile(path: string, fallbackFilename: 
   URL.revokeObjectURL(url);
 }
 
+const DIRECT_UPLOAD_THRESHOLD_BYTES = 3_500_000; // 3.5 MB (margem segura abaixo do limite de 4.5 MB da Vercel)
+
 export const api = {
   publicConfig: () => request<PublicConfig>('/public/config'),
+  publicHealth: () => request<PublicHealth>('/public/health'),
   health: () => request<HealthInfo>('/health'),
 
   listTeamMembers: () => request<TeamMember[]>('/team/members'),
@@ -424,6 +449,98 @@ export const api = {
       method: 'POST',
       body: form,
     });
+  },
+
+  createInboxUploadUrl: (clientId: string, filename: string, contentType: string, sizeBytes: number) =>
+    request<SignedUploadOut>(`/clients/${clientId}/inbox/upload-url`, {
+      method: 'POST',
+      body: JSON.stringify({
+        filename,
+        content_type: contentType || 'application/octet-stream',
+        size_bytes: sizeBytes,
+      }),
+    }),
+
+  ingestUploadedFromStorage: (
+    clientId: string,
+    data: {
+      competence_month: string;
+      bank_account_id?: string;
+      doc_type_hint?: string;
+      uploaded_items: Array<{ storage_key: string; filename: string; mime_type: string }>;
+    },
+  ) =>
+    request<IngestBatchResponse>(`/clients/${clientId}/inbox/ingest-uploaded`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  ingestFilesSmart: async (
+    clientId: string,
+    competenceMonth: string,
+    files: File[],
+    bankAccountId?: string,
+    docTypeHint?: string,
+    onProgress?: (statusText: string) => void,
+  ): Promise<IngestBatchResponse> => {
+    const totalBytes = files.reduce((acc, f) => acc + f.size, 0);
+    const hasLargePayload =
+      totalBytes > DIRECT_UPLOAD_THRESHOLD_BYTES ||
+      files.some((f) => f.size > DIRECT_UPLOAD_THRESHOLD_BYTES);
+
+    if (hasLargePayload && files.length > 0) {
+      onProgress?.(`Preparando upload direto ao Cofre Cloud (${(totalBytes / (1024 * 1024)).toFixed(1)} MB)...`);
+      const firstProbe = await api.createInboxUploadUrl(
+        clientId,
+        files[0].name,
+        files[0].type || 'application/octet-stream',
+        files[0].size,
+      );
+
+      if (firstProbe.direct_upload_supported) {
+        const uploadedItems: Array<{ storage_key: string; filename: string; mime_type: string }> = [];
+        for (let i = 0; i < files.length; i += 1) {
+          const file = files[i];
+          const slot =
+            i === 0
+              ? firstProbe
+              : await api.createInboxUploadUrl(
+                  clientId,
+                  file.name,
+                  file.type || 'application/octet-stream',
+                  file.size,
+                );
+          onProgress?.(`Enviando direto ao Supabase Storage (${i + 1}/${files.length}): ${file.name}`);
+          const putRes = await fetch(slot.signed_url, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': file.type || 'application/octet-stream',
+              'x-upsert': 'true',
+            },
+            body: file,
+          });
+          if (!putRes.ok) {
+            throw new Error(`Falha no upload direto de '${file.name}' (HTTP ${putRes.status}).`);
+          }
+          uploadedItems.push({
+            storage_key: slot.storage_key,
+            filename: file.name,
+            mime_type: file.type || 'application/octet-stream',
+          });
+        }
+
+        onProgress?.('Descompactando e processando parsers/OCR no servidor...');
+        return api.ingestUploadedFromStorage(clientId, {
+          competence_month: competenceMonth,
+          bank_account_id: bankAccountId,
+          doc_type_hint: docTypeHint,
+          uploaded_items: uploadedItems,
+        });
+      }
+    }
+
+    onProgress?.('Processando lote, pacotes ZIP, parsers e OCR...');
+    return api.ingestFiles(clientId, competenceMonth, files, bankAccountId, docTypeHint);
   },
 
   listDocuments: (clientId: string, month?: string) =>
@@ -528,9 +645,9 @@ export const api = {
     request<ReconciliationSummary>(
       `/clients/${clientId}/reconciliation?competence_month=${encodeURIComponent(month)}`,
     ),
-  approveAllMatched: (clientId: string, month: string) =>
+  approveAllMatched: (clientId: string, month: string, minConfidence = 0) =>
     request<{ approved_now: number }>(
-      `/clients/${clientId}/reconciliation/approve-matched?competence_month=${encodeURIComponent(month)}`,
+      `/clients/${clientId}/reconciliation/approve-matched?competence_month=${encodeURIComponent(month)}&min_confidence=${minConfidence}`,
       { method: 'POST' },
     ),
   updateReconciliationItem: (

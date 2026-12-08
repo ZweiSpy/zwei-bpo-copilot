@@ -5,8 +5,10 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
+from urllib.parse import parse_qsl, quote, unquote, urlencode
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -25,17 +27,71 @@ def resolve_bundle_root() -> Path:
 APP_ROOT = resolve_app_root()
 BUNDLE_ROOT = resolve_bundle_root()
 
+_UNSUPPORTED_PSYCOPG_QUERY_KEYS = {"pgbouncer", "schema", "connection_limit", "pool_timeout"}
+
+
+def sanitize_postgres_url(raw_url: str) -> str:
+    """Normaliza URLs Postgres/Supabase para SQLAlchemy + psycopg3:
+    - converte postgres:// -> postgresql+psycopg://
+    - faz URL-encode seguro de senhas com @, #, ?, /, % etc. sem dupla codificação
+    - remove ?pgbouncer=true (parâmetro Prisma que derruba o psycopg3/libpq)
+    - garante sslmode=require em hosts Supabase quando omitido
+    """
+    cleaned = raw_url.strip().strip('"').strip("'").strip()
+    if not cleaned:
+        return ""
+
+    scheme, sep, rest = cleaned.partition("://")
+    if not sep:
+        return cleaned
+
+    scheme_lower = scheme.lower()
+    if scheme_lower not in ("postgres", "postgresql", "postgresql+psycopg", "postgresql+psycopg2"):
+        return cleaned
+
+    target_scheme = "postgresql+psycopg"
+    userinfo, at_sep, host_path_query = rest.rpartition("@")
+    if not at_sep:
+        return f"{target_scheme}://{rest}"
+
+    user, colon_sep, raw_pwd = userinfo.partition(":")
+    enc_user = quote(unquote(user), safe=".-_")
+    enc_pwd = quote(unquote(raw_pwd), safe="") if colon_sep else ""
+    auth_part = f"{enc_user}:{enc_pwd}" if colon_sep else enc_user
+
+    host_path, q_sep, query_str = host_path_query.partition("?")
+    host_path = host_path.split("#", 1)[0].strip()
+
+    filtered_params: list[tuple[str, str]] = []
+    seen_keys: set[str] = set()
+    if q_sep and query_str:
+        query_clean = query_str.split("#", 1)[0]
+        for k, v in parse_qsl(query_clean, keep_blank_values=False):
+            k_low = k.strip().lower()
+            if k_low in _UNSUPPORTED_PSYCOPG_QUERY_KEYS:
+                continue
+            filtered_params.append((k.strip(), v.strip()))
+            seen_keys.add(k_low)
+
+    is_supabase_host = "supabase.co" in host_path.lower() or "pooler.supabase.com" in host_path.lower()
+    if is_supabase_host and "sslmode" not in seen_keys:
+        filtered_params.append(("sslmode", "require"))
+
+    final_query = urlencode(filtered_params)
+    return f"{target_scheme}://{auth_part}@{host_path}" + (f"?{final_query}" if final_query else "")
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=str(APP_ROOT / ".env"),
+        env_file=str(APP_ROOT / ".env") if (APP_ROOT / ".env").exists() else None,
         env_file_encoding="utf-8",
+        str_strip_whitespace=True,
         extra="ignore",
     )
 
     app_name: str = "Zwei BPO Copilot"
-    app_version: str = "2.0.0"
-    app_mode: Literal["desktop", "saas"] = "desktop"
+    app_version: str = "2.1.0"
+    app_mode: Literal["desktop", "saas"] = "saas" if os.getenv("VERCEL") else "desktop"
     public_app_url: str = "http://127.0.0.1:8000"
     encryption_master_key: str = "zwei-dev-local-fallback-key-change-in-production"
     bootstrap_admin_email: str = ""
@@ -76,6 +132,44 @@ class Settings(BaseSettings):
     supabase_jwt_secret: str = ""
     supabase_storage_bucket: str = "bpo-documents"
 
+    @field_validator("app_mode", mode="before")
+    @classmethod
+    def _normalize_app_mode(cls, val: Any) -> str:
+        on_vercel = bool(os.getenv("VERCEL"))
+        if val is None:
+            return "saas" if on_vercel else "desktop"
+        norm = str(val).strip().strip('"').strip("'").strip().lower()
+        if not norm:
+            return "saas" if on_vercel else "desktop"
+        if norm in ("saas", "cloud", "online", "prod", "production", "vercel"):
+            return "saas"
+        if norm in ("desktop", "local"):
+            return "saas" if on_vercel else "desktop"
+        return "saas" if on_vercel else "desktop"
+
+    @field_validator("reconciliation_tolerance_amount", mode="before")
+    @classmethod
+    def _normalize_float(cls, val: Any) -> float:
+        if val is None or str(val).strip() == "":
+            return 0.05
+        return float(str(val).strip().replace(",", "."))
+
+    @field_validator("reconciliation_tolerance_days", mode="before")
+    @classmethod
+    def _normalize_int(cls, val: Any) -> int:
+        if val is None or str(val).strip() == "":
+            return 2
+        return int(str(val).strip())
+
+    @field_validator("olist_dry_run", mode="before")
+    @classmethod
+    def _normalize_bool(cls, val: Any) -> bool:
+        if isinstance(val, bool):
+            return val
+        if val is None or str(val).strip() == "":
+            return True
+        return str(val).strip().lower() in ("1", "true", "yes", "sim", "on")
+
     @property
     def is_serverless(self) -> bool:
         return bool(os.getenv("VERCEL") or self.app_mode == "saas")
@@ -102,13 +196,16 @@ class Settings(BaseSettings):
         return base
 
     @property
+    def uses_direct_supabase_ipv6_port(self) -> bool:
+        raw = self.database_url.strip().lower()
+        return "supabase.co" in raw and "pooler.supabase.com" not in raw and ":6543" not in raw
+
+    @property
     def resolved_database_url(self) -> str:
         raw = self.database_url.strip()
         if raw:
-            if raw.startswith("postgres://"):
-                return raw.replace("postgres://", "postgresql+psycopg://", 1)
-            if raw.startswith("postgresql://") and "+psycopg" not in raw:
-                return raw.replace("postgresql://", "postgresql+psycopg://", 1)
+            if raw.lower().startswith(("postgres://", "postgresql://", "postgresql+")):
+                return sanitize_postgres_url(raw)
             if raw.startswith("sqlite:///./"):
                 rel = raw.replace("sqlite:///./", "")
                 abs_path = (APP_ROOT / rel).resolve()

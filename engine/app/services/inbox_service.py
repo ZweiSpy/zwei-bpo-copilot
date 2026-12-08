@@ -1,8 +1,11 @@
-"""Orquestrador da Caixa de Entrada Universal (Ingestão em lote + SHA-256 + Parsers + OCR)."""
+"""Orquestrador da Caixa de Entrada Universal (Ingestão em lote + Pacotes .ZIP + SHA-256 + Parsers + OCR)."""
 
 from __future__ import annotations
 
+import io
 import json
+import mimetypes
+import zipfile
 from pathlib import Path
 
 from sqlalchemy import select
@@ -13,11 +16,11 @@ from app.models.entities import BankAccount, BankTransaction, Document, ErpEntry
 from app.models.schemas import IngestBatchResponse, IngestFileResult
 from app.services.categorization.cleaner import clean_statement_description, normalize_merchant_pattern
 from app.services.categorization.rule_engine import suggest_category
-from app.services.ocr.receipt_ocr import extract_receipt_data
-from app.services.parsers.csv_parser import parse_csv_statement
-from app.services.parsers.ofx_parser import parse_ofx
-from app.services.parsers.spreadsheet_parser import parse_erp_spreadsheet
-from app.services.parsers.xml_nfe_parser import parse_xml_nfe
+
+MAX_ZIP_FILES = 200
+MAX_SINGLE_UNZIPPED_BYTES = 25 * 1024 * 1024
+MAX_TOTAL_UNZIPPED_BYTES = 80 * 1024 * 1024
+_IGNORED_ZIP_NAMES = {".ds_store", "thumbs.db", "desktop.ini"}
 
 
 def detect_doc_type(filename: str, hint: str | None = None) -> str:
@@ -39,6 +42,119 @@ def detect_doc_type(filename: str, hint: str | None = None) -> str:
     return "other"
 
 
+def expand_zip_archive(
+    zip_filename: str,
+    zip_bytes: bytes,
+) -> tuple[list[tuple[str, str, str, bytes]], list[IngestFileResult]]:
+    """Descompacta pacote .ZIP em memória com proteção contra Zip Slip e Zip Bomb.
+    Retorna:
+      - lista de (display_name, inner_filename, mime_type, file_bytes)
+      - lista de erros de extração (caso o ZIP esteja corrompido ou exceda limites)
+    """
+    extracted: list[tuple[str, str, str, bytes]] = []
+    errors: list[IngestFileResult] = []
+    zip_base = Path(zip_filename).name
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            infos = [i for i in zf.infolist() if not i.is_dir()]
+            if len(infos) > MAX_ZIP_FILES:
+                errors.append(
+                    IngestFileResult(
+                        filename=zip_base,
+                        status="error",
+                        doc_type="zip",
+                        message=f"Pacote ZIP excede o limite de {MAX_ZIP_FILES} arquivos por lote.",
+                    )
+                )
+                return [], errors
+
+            total_bytes = 0
+            valid_members = 0
+            for info in infos:
+                raw_inner = info.filename.replace("\\", "/")
+                if raw_inner.startswith("__MACOSX/") or "/__MACOSX/" in raw_inner:
+                    continue
+                inner_name = Path(raw_inner).name.strip()
+                if not inner_name or inner_name.startswith("._") or inner_name.lower() in _IGNORED_ZIP_NAMES:
+                    continue
+                if info.flag_bits & 0x1:
+                    errors.append(
+                        IngestFileResult(
+                            filename=f"{zip_base} ▸ {inner_name}",
+                            status="error",
+                            doc_type="zip",
+                            message="Arquivo ZIP protegido por senha não é suportado.",
+                        )
+                    )
+                    continue
+                if info.file_size > MAX_SINGLE_UNZIPPED_BYTES:
+                    errors.append(
+                        IngestFileResult(
+                            filename=f"{zip_base} ▸ {inner_name}",
+                            status="error",
+                            doc_type="zip",
+                            message="Arquivo interno excede o limite de 25 MB.",
+                        )
+                    )
+                    continue
+                total_bytes += info.file_size
+                if total_bytes > MAX_TOTAL_UNZIPPED_BYTES:
+                    errors.append(
+                        IngestFileResult(
+                            filename=zip_base,
+                            status="error",
+                            doc_type="zip",
+                            message="Volume descompactado do ZIP excede o limite de segurança de 80 MB.",
+                        )
+                    )
+                    break
+
+                member_bytes = zf.read(info)
+                if not member_bytes:
+                    continue
+                guessed_mime, _ = mimetypes.guess_type(inner_name)
+                extracted.append(
+                    (
+                        f"{zip_base} ▸ {inner_name}",
+                        inner_name,
+                        guessed_mime or "application/octet-stream",
+                        member_bytes,
+                    )
+                )
+                valid_members += 1
+
+            if valid_members == 0 and not errors:
+                errors.append(
+                    IngestFileResult(
+                        filename=zip_base,
+                        status="error",
+                        doc_type="zip",
+                        message="Pacote ZIP não contém arquivos válidos para importação.",
+                    )
+                )
+    except zipfile.BadZipFile:
+        errors.append(
+            IngestFileResult(
+                filename=zip_base,
+                status="error",
+                doc_type="zip",
+                message="Arquivo .ZIP inválido ou corrompido.",
+            )
+        )
+    except Exception as exc:
+        errors.append(
+            IngestFileResult(
+                filename=zip_base,
+                status="error",
+                doc_type="zip",
+                message=f"Falha ao descompactar ZIP: {exc}",
+            )
+        )
+
+    return extracted, errors
+
+
 def _resolve_default_account(db: Session, workspace_id: str, client_id: str, bank_account_id: str | None) -> BankAccount:
     if bank_account_id:
         acc = db.scalar(
@@ -58,7 +174,6 @@ def _resolve_default_account(db: Session, workspace_id: str, client_id: str, ban
     )
     if acc:
         return acc
-    # Cria conta principal automaticamente se cliente ainda não cadastrou
     acc = BankAccount(
         workspace_id=workspace_id,
         client_id=client_id,
@@ -82,7 +197,7 @@ def ingest_files_batch(
     bank_account_id: str | None = None,
     doc_type_hint: str | None = None,
 ) -> IngestBatchResponse:
-    """Processa um lote heterogêneo de arquivos com desduplicação SHA-256."""
+    """Processa um lote heterogêneo de arquivos (incluindo pacotes .ZIP) com desduplicação SHA-256."""
     results: list[IngestFileResult] = []
     imported_count = 0
     duplicate_count = 0
@@ -90,14 +205,24 @@ def ingest_files_batch(
     total_tx_created = 0
     total_erp_created = 0
 
+    # Expande pacotes .ZIP de forma transparente mantendo rastreabilidade por arquivo
+    expanded_items: list[tuple[str, str, str, bytes]] = []  # (display_name, clean_name, mime, bytes)
     for filename, mime_type, content in files:
         if not content:
             error_count += 1
-            results.append(
-                IngestFileResult(filename=filename, status="error", message="Arquivo vazio.")
-            )
+            results.append(IngestFileResult(filename=filename, status="error", message="Arquivo vazio."))
             continue
+        if filename.lower().endswith(".zip"):
+            zip_files, zip_errors = expand_zip_archive(filename, content)
+            expanded_items.extend(zip_files)
+            if zip_errors:
+                error_count += len(zip_errors)
+                results.extend(zip_errors)
+        else:
+            clean_name = Path(filename).name
+            expanded_items.append((filename, clean_name, mime_type, content))
 
+    for display_name, clean_filename, mime_type, content in expanded_items:
         sha = compute_sha256(content)
         existing_doc = db.scalar(
             select(Document).where(
@@ -110,7 +235,7 @@ def ingest_files_batch(
             duplicate_count += 1
             results.append(
                 IngestFileResult(
-                    filename=filename,
+                    filename=display_name,
                     status="duplicate",
                     doc_type=existing_doc.doc_type,
                     document_id=existing_doc.id,
@@ -119,9 +244,9 @@ def ingest_files_batch(
             )
             continue
 
-        doc_type = detect_doc_type(filename, doc_type_hint)
+        doc_type = detect_doc_type(clean_filename, doc_type_hint)
         try:
-            storage_key, sha = storage.save(workspace_id, client_id, filename, content)
+            storage_key, sha = storage.save(workspace_id, client_id, clean_filename, content)
             extracted_text = ""
             extracted_json: dict = {}
             parsed_amount: float | None = None
@@ -138,7 +263,7 @@ def ingest_files_batch(
                 client_id=client_id,
                 competence_month=competence_month,
                 doc_type=doc_type,
-                filename=Path(filename).name,
+                filename=clean_filename,
                 mime_type=mime_type or "application/octet-stream",
                 size_bytes=len(content),
                 sha256_hash=sha,
@@ -148,10 +273,13 @@ def ingest_files_batch(
             db.flush()
 
             if doc_type == "statement":
+                from app.services.parsers.csv_parser import parse_csv_statement
+                from app.services.parsers.ofx_parser import parse_ofx
+
                 account = _resolve_default_account(db, workspace_id, client_id, bank_account_id)
                 parsed_txs, extracted_text = (
                     parse_ofx(content, account.id)
-                    if filename.lower().endswith(".ofx")
+                    if clean_filename.lower().endswith(".ofx")
                     else parse_csv_statement(content, account.id)
                 )
                 extracted_json = {"transactions_found": len(parsed_txs), "bank_account_id": account.id}
@@ -191,6 +319,8 @@ def ingest_files_batch(
                     tx_created += 1
 
             elif doc_type == "nfe":
+                from app.services.parsers.xml_nfe_parser import parse_xml_nfe
+
                 nfe = parse_xml_nfe(content)
                 extracted_text = nfe.extracted_text
                 parsed_amount = nfe.valor_total
@@ -208,7 +338,9 @@ def ingest_files_batch(
                 }
 
             elif doc_type == "receipt":
-                rec = extract_receipt_data(content, filename)
+                from app.services.ocr.receipt_ocr import extract_receipt_data
+
+                rec = extract_receipt_data(content, clean_filename)
                 extracted_text = rec.extracted_text
                 ocr_used = rec.ocr_used
                 parsed_amount = rec.amount
@@ -222,8 +354,10 @@ def ingest_files_batch(
                 }
 
             elif doc_type == "erp_sheet":
-                source_tag = "vhsys_sheet" if "vhsys" in filename.lower() else "spreadsheet"
-                erp_rows, extracted_text = parse_erp_spreadsheet(content, filename, source=source_tag)
+                from app.services.parsers.spreadsheet_parser import parse_erp_spreadsheet
+
+                source_tag = "vhsys_sheet" if "vhsys" in clean_filename.lower() else "spreadsheet"
+                erp_rows, extracted_text = parse_erp_spreadsheet(content, clean_filename, source=source_tag)
                 extracted_json = {"erp_rows_found": len(erp_rows), "source": source_tag}
                 for er in erp_rows:
                     dup_erp = db.scalar(
@@ -253,7 +387,7 @@ def ingest_files_batch(
                             status=er.status,
                             document_number=er.document_number,
                             fingerprint_hash=er.fingerprint_hash,
-                            raw_json=json.dumps({"filename": filename}),
+                            raw_json=json.dumps({"filename": clean_filename}),
                         )
                     )
                     erp_created += 1
@@ -275,7 +409,7 @@ def ingest_files_batch(
 
             results.append(
                 IngestFileResult(
-                    filename=filename,
+                    filename=display_name,
                     status="imported",
                     doc_type=doc_type,
                     document_id=doc.id,
@@ -291,7 +425,7 @@ def ingest_files_batch(
             error_count += 1
             results.append(
                 IngestFileResult(
-                    filename=filename,
+                    filename=display_name,
                     status="error",
                     doc_type=doc_type,
                     message=f"Erro ao processar: {exc}",
@@ -301,7 +435,7 @@ def ingest_files_batch(
     return IngestBatchResponse(
         client_id=client_id,
         competence_month=competence_month,
-        total_files=len(files),
+        total_files=len(expanded_items) + (error_count if not expanded_items else 0),
         imported_count=imported_count,
         duplicate_count=duplicate_count,
         error_count=error_count,
