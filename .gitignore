@@ -8,6 +8,10 @@
 !.env.example
 config.env
 refresh_token.txt
+ENCRYPTION_MASTER_KEY_SUPABASE_ZWEIBPO_COPILOT.txt
+*ENCRYPTION_MASTER_KEY*.txt
+*SUPABASE*.txt
+*secret*.txt
 *credentials*.json
 *.pfx
 *.p12
