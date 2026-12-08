@@ -1,0 +1,76 @@
+# ==============================================================================
+# Zwei BPO Copilot — .gitignore Oficial (Segurança LGPD + Cloud Vercel/Supabase)
+# ==============================================================================
+
+# 1. Segredos, Chaves & Variáveis de Ambiente (NUNCA versionar)
+.env
+.env.*
+!.env.example
+config.env
+refresh_token.txt
+*credentials*.json
+*.pfx
+*.p12
+*.pem
+*.key
+*.crt
+
+# 2. Bancos Locais & Dados Reais de Clientes (LGPD / Escritório)
+data/
+storage/
+uploads/
+tmp/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.ofx
+*.OFX
+*.qfx
+
+# Bloqueia documentos fiscais/financeiros reais soltos na pasta (exceto fixtures sintéticas de teste)
+*.pdf
+*.xml
+*.xlsx
+*.xls
+!engine/tests/fixtures/**
+
+# 3. Python, Virtualenvs & Empacotamento Desktop (PyInstaller)
+.venv/
+venv/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.spec
+*.spec.bak
+
+# 4. Frontend Node / Vite
+node_modules/
+web/node_modules/
+web/dist/
+web/.vite/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# 5. Vercel, Logs & Sistema Operacional
+.vercel/
+*.log
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini

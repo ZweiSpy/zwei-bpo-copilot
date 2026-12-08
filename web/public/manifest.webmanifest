@@ -1,0 +1,23 @@
+{
+  "name": "Zwei BPO Copilot",
+  "short_name": "Zwei BPO",
+  "description": "Central inteligente de BPO Financeiro, Conciliação Automatizada e Hub ERP da Zwei Coorporações LTDA.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#020617",
+  "theme_color": "#020617",
+  "icons": [
+    {
+      "src": "/z-logo.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/z-icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
