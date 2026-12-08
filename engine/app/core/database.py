@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator
+import re
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
@@ -41,7 +42,7 @@ def build_engine(database_url: str | None = None) -> Engine:
         return eng
 
     # Em Vercel Serverless + Supabase Transaction Pooler (porta 6543), NullPool + prepare_threshold=None
-    connect_args = {"prepare_threshold": None, "connect_timeout": 8} if "+psycopg" in url else {}
+    connect_args = {"prepare_threshold": None, "connect_timeout": 12} if "+psycopg" in url else {}
     return create_engine(
         url,
         poolclass=NullPool,
@@ -124,8 +125,27 @@ def check_database_connectivity() -> dict[str, object]:
                 )
             elif "password authentication failed" in low:
                 friendly = "Senha recusada pelo PostgreSQL do Supabase. Revise a senha em DATABASE_URL na Vercel."
+            elif "tenant or user not found" in low:
+                friendly = (
+                    "Supabase Pooler retornou 'Tenant or user not found'. Confira se a região do host "
+                    "(ex.: aws-0-us-west-2.pooler.supabase.com) e o usuário postgres.<project_ref> em DATABASE_URL "
+                    "são idênticos aos do modal Connect -> Transaction pooler do Supabase."
+                )
+            elif "circuit breaker open" in low:
+                friendly = (
+                    "O Pooler do Supabase ativou bloqueio temporário (Circuit Breaker) após tentativas anteriores "
+                    "de senha incorreta. Aguarde cerca de 2 a 5 minutos e recarregue a página."
+                )
+            elif "timeout expired" in low or "timed out" in low:
+                friendly = (
+                    "Timeout de rede ao conectar no host do DATABASE_URL. Confira se o endereço "
+                    "*.pooler.supabase.com e a porta (6543 ou 5432) batem exatamente com o painel Connect do Supabase."
+                )
+            elif "name or service not known" in low or "nodename nor servname" in low or "could not translate host name" in low:
+                friendly = "Hostname inválido na DATABASE_URL (DNS não encontrado). Confira o host copiado do Supabase."
             else:
-                friendly = f"Falha ao conectar no banco de dados ({type(exc).__name__})."
+                safe_line = re.sub(r"://[^@\s]+@", "://***@", err_text.split("\n")[0])[:180]
+                friendly = f"Falha ao conectar no banco ({type(exc).__name__}): {safe_line}"
         return {"reachable": False, "backend": backend, "schema_ready": False, "warning": friendly}
 
 

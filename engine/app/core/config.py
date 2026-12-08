@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Literal
@@ -30,9 +31,16 @@ BUNDLE_ROOT = resolve_bundle_root()
 _UNSUPPORTED_PSYCOPG_QUERY_KEYS = {"pgbouncer", "schema", "connection_limit", "pool_timeout"}
 
 
-def sanitize_postgres_url(raw_url: str) -> str:
+def extract_supabase_project_ref(supabase_url: str) -> str:
+    """Extrai o project_ref oficial (ex.: eyzgyoohvgcltsfmwbr) a partir de SUPABASE_URL."""
+    m = re.search(r"https?://([a-z0-9]{12,32})\.supabase\.co", (supabase_url or "").strip().lower())
+    return m.group(1) if m else ""
+
+
+def sanitize_postgres_url(raw_url: str, supabase_project_ref: str = "") -> str:
     """Normaliza URLs Postgres/Supabase para SQLAlchemy + psycopg3:
     - converte postgres:// -> postgresql+psycopg://
+    - corrige automaticamente o sufixo postgres.<project_ref> no Supavisor Pooler quando SUPABASE_URL está presente
     - faz URL-encode seguro de senhas com @, #, ?, /, % etc. sem dupla codificação
     - remove ?pgbouncer=true (parâmetro Prisma que derruba o psycopg3/libpq)
     - garante sslmode=require em hosts Supabase quando omitido
@@ -54,13 +62,20 @@ def sanitize_postgres_url(raw_url: str) -> str:
     if not at_sep:
         return f"{target_scheme}://{rest}"
 
-    user, colon_sep, raw_pwd = userinfo.partition(":")
-    enc_user = quote(unquote(user), safe=".-_")
-    enc_pwd = quote(unquote(raw_pwd), safe="") if colon_sep else ""
-    auth_part = f"{enc_user}:{enc_pwd}" if colon_sep else enc_user
-
     host_path, q_sep, query_str = host_path_query.partition("?")
     host_path = host_path.split("#", 1)[0].strip()
+
+    user, colon_sep, raw_pwd = userinfo.partition(":")
+    clean_user = unquote(user).strip()
+    if "pooler.supabase.com" in host_path.lower() and supabase_project_ref:
+        if clean_user == "postgres" or (
+            clean_user.startswith("postgres.") and clean_user != f"postgres.{supabase_project_ref}"
+        ):
+            clean_user = f"postgres.{supabase_project_ref}"
+
+    enc_user = quote(clean_user, safe=".-_")
+    enc_pwd = quote(unquote(raw_pwd), safe="") if colon_sep else ""
+    auth_part = f"{enc_user}:{enc_pwd}" if colon_sep else enc_user
 
     filtered_params: list[tuple[str, str]] = []
     seen_keys: set[str] = set()
@@ -205,7 +220,8 @@ class Settings(BaseSettings):
         raw = self.database_url.strip()
         if raw:
             if raw.lower().startswith(("postgres://", "postgresql://", "postgresql+")):
-                return sanitize_postgres_url(raw)
+                proj_ref = extract_supabase_project_ref(self.supabase_url)
+                return sanitize_postgres_url(raw, supabase_project_ref=proj_ref)
             if raw.startswith("sqlite:///./"):
                 rel = raw.replace("sqlite:///./", "")
                 abs_path = (APP_ROOT / rel).resolve()

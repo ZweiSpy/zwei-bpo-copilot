@@ -35,6 +35,13 @@ def test_postgres_url_sanitizer_and_vercel_settings_resilience(monkeypatch):
     clean_again = sanitize_postgres_url(clean)
     assert "Minh%40Senh%23Forte%3F9%2F1@" in clean_again
 
+    # Auto-cura do usuário postgres.<project_ref> no Pooler quando SUPABASE_URL é conhecida
+    healed = sanitize_postgres_url(
+        "postgresql://postgres.typo123:SenhaOk99@aws-0-us-west-2.pooler.supabase.com:6543/postgres",
+        supabase_project_ref="eyzgyoohvgcltsfmwbr",
+    )
+    assert "postgresql+psycopg://postgres.eyzgyoohvgcltsfmwbr:SenhaOk99@" in healed
+
     # Em ambiente VERCEL=1, APP_MODE com espaços/maiúsculas ou vazio resolve para 'saas'
     monkeypatch.setenv("VERCEL", "1")
     s1 = Settings(app_mode="  SAAS  ")  # type: ignore[arg-type]
